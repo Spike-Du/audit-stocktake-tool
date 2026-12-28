@@ -2,7 +2,7 @@
 (function () {
   'use strict';
   var P = window.ParseKit;
-  var APP_VER = 'v25';
+  var APP_VER = 'v25.4';
   var WEEK = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
   var KINDS = ['固定资产', '存货', '在建工程'];
   var STATUSES = ['未盘', '已盘', '账实相符', '盘亏', '盘盈', '待查'];
@@ -592,13 +592,21 @@
       if (f.status === 'diff' && !(i.status === '盘亏' || i.status === '盘盈')) return false;
       if (kw) {
         var hay = [i.name, i.code, i.model, i.location, i.company, i.note].join(' ').toLowerCase();
-        if (hay.indexOf(kw) < 0) return false;
+        var serial = String(i.sourceSerial == null ? '' : i.sourceSerial).trim().toLowerCase();
+        if (serial !== kw && hay.indexOf(kw) < 0) return false;
       }
       return true;
     });
     if (S.sort === 'undone') arr.sort(function (a, b) { return (a.status === '未盘' ? 0 : 1) - (b.status === '未盘' ? 0 : 1) || (a.ord || 0) - (b.ord || 0); });
     else if (S.sort === 'diff') arr.sort(function (a, b) { return (isDiff(b) ? 1 : 0) - (isDiff(a) ? 1 : 0) || (a.ord || 0) - (b.ord || 0); });
     else if (S.sort === 'name') arr.sort(function (a, b) { return String(a.name).localeCompare(String(b.name), 'zh'); });
+    if (kw) {
+      arr.sort(function (a, b) {
+        var aExact = String(a.sourceSerial == null ? '' : a.sourceSerial).trim().toLowerCase() === kw;
+        var bExact = String(b.sourceSerial == null ? '' : b.sourceSerial).trim().toLowerCase() === kw;
+        return Number(bExact) - Number(aExact);
+      });
+    }
     return arr;
   }
   function isDiff(i) { return i.status === '盘亏' || i.status === '盘盈'; }
