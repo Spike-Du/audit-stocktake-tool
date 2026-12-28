@@ -1,0 +1,8 @@
+.signing/
+交付/
+.qa/
+验收/
+*.p12
+*.keystore
+*.jks
+*.dpapi

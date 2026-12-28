@@ -1,0 +1,26 @@
+{
+  "name": "REANDA现场盘点助手 v25",
+  "short_name": "盘点助手v25",
+  "description": "离线资产/存货/在建工程盘点：导入盘点表、现场拍照自动命名、实盘数量与差异导出",
+  "lang": "zh-CN",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#eef2f7",
+  "theme_color": "#17427a",
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
