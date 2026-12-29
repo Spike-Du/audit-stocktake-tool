@@ -8,6 +8,9 @@ import android.graphics.Insets;
 import android.net.Uri;
 import android.os.*;
 import android.provider.MediaStore;
+import android.provider.DocumentsContract;
+import android.database.Cursor;
+import org.json.*;
 import android.view.*;
 import android.webkit.*;
 import android.widget.Toast;
@@ -66,6 +69,52 @@ public final class MainActivity extends Activity {
                 Collections.singletonMap("X-Filename",Uri.encode(name==null?"盘点表":name)),data);
         } catch(Exception e) { return missing(); }
     }
+    private final Map<String, Uri> folderPhotos = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final int PICK_PHOTO_FOLDER = 12;
+    private final java.util.concurrent.ExecutorService folderReader =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
+
+    private void readPhotoFolder(Uri tree) {
+        folderReader.execute(() -> {
+            JSONArray files = new JSONArray();
+            Map<String, Uri> selected = new HashMap<>();
+            String error = "";
+            try {
+                String parent = DocumentsContract.getTreeDocumentId(tree);
+                Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent);
+                String[] columns = {"document_id", "_display_name", "mime_type"};
+                try (Cursor cursor = getContentResolver().query(children, columns, null, null, null)) {
+                    if (cursor == null) throw new IOException();
+                    while (cursor.moveToNext()) {
+                        String mime = cursor.getString(2);
+                        String name = cursor.getString(1);
+                        if (name == null || mime == null || !mime.startsWith("image/")) continue;
+                        String key = UUID.randomUUID().toString();
+                        selected.put(key, DocumentsContract.buildDocumentUriUsingTree(tree, cursor.getString(0)));
+                        files.put(new JSONObject().put("name", name).put("id", key));
+                    }
+                }
+            } catch (Exception e) { error = "无法读取照片文件夹，请重新选择"; }
+            final String message = error;
+            runOnUiThread(() -> {
+                if (isDestroyed()) return;
+                folderPhotos.clear();
+                if (message.isEmpty()) folderPhotos.putAll(selected);
+                web.evaluateJavascript("window.receivePhotoFolder(" + files + "," + JSONObject.quote(message) + ")", null);
+            });
+        });
+    }
+
+    private WebResourceResponse folderPhoto(String id) {
+        Uri photo = folderPhotos.get(id);
+        if (photo == null) return missing();
+        try {
+            InputStream stream = getContentResolver().openInputStream(photo);
+            if (stream != null) return new WebResourceResponse("application/octet-stream", null, stream);
+        } catch (Exception ignored) {}
+        return missing();
+    }
+
     private DownloadWriter writer;
     private ValueCallback<Uri[]> chooser;
     private Uri capture;
@@ -103,12 +152,24 @@ public final class MainActivity extends Activity {
                         Manifest.permission.ACCESS_FINE_LOCATION}, LOCATION));
             }
         }, "StocktakeLocation");
+        web.addJavascriptInterface(new Object() {
+            @JavascriptInterface public void pick() {
+                runOnUiThread(() -> {
+                    try { startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), PICK_PHOTO_FOLDER); }
+                    catch (ActivityNotFoundException e) {
+                        web.evaluateJavascript("window.receivePhotoFolder([], '设备未提供文件夹选择器')", null);
+                    }
+                });
+            }
+            @JavascriptInterface public void clear() { folderPhotos.clear(); }
+        }, "StocktakePhotoFolders");
         web.setWebViewClient(new WebViewClient() {
             @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
                 Uri u = r.getUrl();
                 if (!local(u) || !"GET".equals(r.getMethod())) return missing();
                 String path = u.getPath();
                 if (path != null && path.startsWith("/shared/")) return shared(path.substring(8));
+                if (path != null && path.startsWith("/folder-photo/")) return folderPhoto(path.substring(14));
                 if ("/address".equals(path)) return address(u);
                 if (path == null || !path.matches("/[a-zA-Z0-9_.-]+")) return missing();
                 String name = path.substring(1);
@@ -203,6 +264,11 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request,result,data);
+        if (request == PICK_PHOTO_FOLDER) {
+            if (result == RESULT_OK && data != null && data.getData() != null) readPhotoFolder(data.getData());
+            else web.evaluateJavascript("window.receivePhotoFolder(null, '')", null);
+            return;
+        }
         if (request != PICK || chooser == null) return;
         ArrayList<Uri> selected = new ArrayList<>();
         if (result == RESULT_OK) {
@@ -225,6 +291,8 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onDestroy() {
         if (chooser != null) chooser.onReceiveValue(null);
+        folderReader.shutdownNow();
+        folderPhotos.clear();
         web.removeJavascriptInterface("StocktakeFiles");
         web.destroy(); writer.abort();
         super.onDestroy();

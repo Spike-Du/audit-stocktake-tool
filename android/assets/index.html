@@ -4,13 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,maximum-scale=1,user-scalable=no">
 <meta name="theme-color" content="#17427a">
-<title>REANDA现场盘点助手 v25</title>
+<title>盘点助手</title>
 <link rel="manifest" href="./manifest.webmanifest">
 <link rel="icon" type="image/png" href="./icon-192.png">
 <link rel="apple-touch-icon" href="./icon-192.png">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-title" content="盘点助手v25">
+<meta name="apple-mobile-web-app-title" content="盘点助手">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' blob:; manifest-src 'self'; frame-src 'none'; base-uri 'none'; form-action 'none'">
 <style>
@@ -46,6 +46,13 @@ header.top .r2 .re{margin-left:auto;flex:none;background:rgba(255,255,255,.18);b
   color:#fff;border-radius:8px;padding:6px 10px;font-size:12px}
 /* ---- 主区 ---- */
 main{padding:10px 10px 40px;max-width:760px;margin:0 auto}
+.batch-photo-button{width:100%;margin-bottom:10px}
+#photoImport{width:min(92vw,500px);max-height:85vh;padding:16px}
+#photoImport h3{margin:0 0 12px}
+#photoImport label{display:block;margin:10px 0 5px;font-weight:600}
+#photoImport .photo-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
+#photoPreview{max-height:30vh;overflow:auto;overflow-wrap:anywhere}
+#photoPreview li{margin:5px 0}
 .toolbar{display:flex;gap:8px;margin-bottom:10px}
 .btn{flex:1;min-height:46px;border-radius:11px;border:1px solid var(--line);background:var(--card);
   font-size:15px;font-weight:600;color:var(--ink);padding:0 10px}
@@ -185,7 +192,7 @@ select:focus,input:focus,textarea:focus{border-color:var(--pri2);background:#fff
   <div class="r1">
     <div class="brand-wrap">
       <span class="brand-logo-box"><img class="brand-logo" src="./logo-reanda.png" alt="REANDA Certified Public Accountants (Special General Partnership) 利安达会计师事务所（特殊普通合伙）"></span>
-      <div class="brand">现场盘点助手<span class="ver">v25.5</span></div>
+      <div class="brand">盘点助手<span class="ver">v25.6</span></div>
     </div>
     <div class="clock"><div class="t" id="clkTime">--:--:--</div><div class="d" id="clkDate"></div></div>
   </div>
@@ -198,9 +205,11 @@ select:focus,input:focus,textarea:focus{border-color:var(--pri2);background:#fff
 <main>
   <div class="toolbar">
     <button class="btn primary" id="btnImport">导入盘点表</button>
-    <button class="btn" id="btnExport">导出</button>
+    <button class="btn" id="btnExport">导出盘点照片</button>
     <button class="btn ghost" id="btnHelp">说明</button>
   </div>
+
+  <button class="btn batch-photo-button" id="btnPhotoImport">导入资产照片</button>
 
   <section class="filters">
     <div class="selects">
@@ -255,7 +264,7 @@ select:focus,input:focus,textarea:focus{border-color:var(--pri2);background:#fff
 <section class="sheet hidden" id="exportView">
   <div class="sh-head">
     <button class="hbtn" id="eBack">‹ 返回</button>
-    <div class="ttl">按公司导出</div>
+    <div class="ttl">按公司导出盘点照片</div>
   </div>
   <div class="sh-body" id="eBody"></div>
 </section>
@@ -279,8 +288,32 @@ select:focus,input:focus,textarea:focus{border-color:var(--pri2);background:#fff
   <div id="companyList" class="company-list"></div>
   <button type="button" id="companyClose" class="company-close">关闭</button>
 </dialog>
+<dialog id="photoImport" class="company-dialog" aria-labelledby="photoImportTitle">
+  <h3 id="photoImportTitle">导入资产照片</h3>
+  <label for="photoCompany">1. 选择公司</label>
+  <select id="photoCompany"></select>
+  <label>2. 选择照片来源</label>
+  <div class="photo-actions">
+    <button type="button" class="btn" id="pickBatchPhotos">多选照片</button>
+    <button type="button" class="btn" id="pickPhotoFolder">选择照片文件夹</button>
+  </div>
+  <p id="photoSourceStatus" role="status"></p>
+  <label for="photoMatchMode">3. 选择文件名匹配方式</label>
+  <select id="photoMatchMode">
+    <option value="">请选择匹配方式</option>
+    <option value="sourceSerial">盘点表序号</option>
+    <option value="name">盘点表资产名称</option>
+  </select>
+  <p id="photoSummary" role="status"></p>
+  <ul id="photoPreview" aria-label="照片匹配结果"></ul>
+  <div class="photo-actions">
+    <button type="button" class="btn" id="photoImportClose">关闭</button>
+    <button type="button" class="btn primary" id="photoImportSave" disabled>确认导入</button>
+  </div>
+</dialog>
+<input type="file" id="inBatchPhotos" class="hidden" accept="image/*" multiple>
 <dialog id="importSources" style="max-width:88%;border:0;border-radius:14px;padding:20px;color:#16202c">
-<h3 style="margin:0">导入盘点表</h3><p>QQ、微信、企业微信：打开并下载 Excel 附件，在右上角菜单选「其他应用打开」或「分享」，选择「现场盘点助手」。</p>
+<h3 style="margin:0">导入盘点表</h3><p>QQ、微信、企业微信：打开并下载 Excel 附件，在右上角菜单选「其他应用打开」或「分享」，选择「盘点助手」。</p>
 <p>WPS：在「分享」里选「以文件发送」。如果菜单里只有链接，请先将文件另存到手机的下载目录。</p>
 <button class="act" id="pickLocal">选择手机中的文件</button><button class="act" id="cancelSource">返回</button></dialog>
 <input type="file" id="inFile" class="hidden" accept=".xlsx,.xls,.xlsm,.csv,.txt" multiple>

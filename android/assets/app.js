@@ -2,7 +2,7 @@
 (function () {
   'use strict';
   var P = window.ParseKit;
-  var APP_VER = 'v25.5';
+  var APP_VER = 'v25.6';
   var WEEK = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
   var KINDS = ['固定资产', '存货', '在建工程'];
   var STATUSES = ['未盘', '已盘', '账实相符', '盘亏', '盘盈', '待查'];
@@ -394,9 +394,9 @@
     });
     ctx.shadowColor = 'transparent'; ctx.shadowBlur = 0; ctx.shadowOffsetY = 0;
   }
-  async function processPhoto(file, it) {
+  async function processPhoto(file, it, batchImport) {
     var ts = Date.now();
-    var loc = S.lastLoc ? { lat: S.lastLoc.lat, lng: S.lastLoc.lng, acc: S.lastLoc.acc, addr: S.lastLoc.addr || '' } : null;
+    var loc = !batchImport && S.lastLoc ? { lat: S.lastLoc.lat, lng: S.lastLoc.lng, acc: S.lastLoc.acc, addr: S.lastLoc.addr || '' } : null;
     // 在建工程：建设地点 = 定位地点（拍照时取当前定位地址写入）
     if (it.kind === '在建工程' && loc && loc.addr) it.location = loc.addr;
     try {
@@ -408,10 +408,12 @@
       ctx.drawImage(bmp, 0, 0, w, h);
       if (bmp.close) bmp.close();
       var wmT = '';
-      if (S.settings.watermark) { wmT = watermarkTitle(); drawWatermark(ctx, w, h, it, ts, loc); }
+      var addWatermark = !batchImport && S.settings.watermark;
+      if (addWatermark) { wmT = watermarkTitle(); drawWatermark(ctx, w, h, it, ts, loc); }
       var blob = await new Promise(function (res) { cv.toBlob(function (b) { res(b); }, 'image/jpeg', 0.82); });
-      if (blob) return { blob: blob, ts: ts, loc: loc, watermarked: !!S.settings.watermark, wmTitle: wmT };
+      if (blob) return { blob: blob, ts: ts, loc: loc, watermarked: addWatermark, wmTitle: wmT };
     } catch (e) { }
+    if (batchImport) throw new Error('无法解码此图片');
     if (S.settings.watermark) throw new Error('这张照片无法生成水印，请重新拍照或选择 JPG / PNG 图片。');
     return { blob: file, ts: ts, loc: loc, watermarked: false, wmTitle: '' };
   }
@@ -1095,6 +1097,167 @@
     location.assign(useAmap ? links.amap : links.baidu);
   }
 
+  function photoMatchKey(value) {
+    return String(value == null ? '' : value).normalize('NFKC').trim().toLowerCase();
+  }
+
+  function matchPhotoFiles(files, items, field) {
+    var byKey = new Map();
+    items.forEach(function (item) {
+      var key = photoMatchKey(item[field]);
+      if (!key) return;
+      if (!byKey.has(key)) byKey.set(key, []);
+      byKey.get(key).push(item);
+    });
+    return files.map(function (file) {
+      var stem = photoMatchKey(file.name.replace(/\.[^.]+$/, ''));
+      var candidates = byKey.get(stem);
+      var base = stem.replace(/(?:[ _-]+(?:照片)?[0-9]+|\s*\([0-9]+\))$/, '');
+      if (!candidates && base !== stem) candidates = byKey.get(base.trim());
+      return { file: file, item: candidates && candidates.length === 1 ? candidates[0] : null,
+        status: candidates ? (candidates.length === 1 ? '匹配' : '重复资产，需核对') : '未匹配' };
+    });
+  }
+
+  async function saveBatchPhoto(item, file) {
+    var photo = await processPhoto(file, item, true);
+    await new Promise(function (resolve, reject) {
+      var tx = DB.transaction(['items', 'photos', 'pmeta'], 'readwrite');
+      var items = tx.objectStore('items');
+      var lookup = items.get(item.id);
+      lookup.onsuccess = function () {
+        var current = lookup.result;
+        if (!current) { tx.abort(); return; }
+        var sequence = (current.pseq || 0) + 1;
+        var id = 'p' + crypto.randomUUID();
+        var meta = { id: id, itemId: item.id, fileName: photoFileName(current, sequence, photo.ts),
+          ts: photo.ts, lat: null, lng: null, acc: null, addr: '', size: photo.blob.size,
+          watermarked: false, wmTitle: '' };
+        current.pseq = sequence;
+        current.photos = (current.photos || []).concat(id);
+        current.updatedAt = photo.ts;
+        if (current.kind === '在建工程') {
+          current.cf = current.cf || {};
+          if (!current.cf.visitRef) current.cf.visitRef = meta.fileName;
+        }
+        items.put(current);
+        tx.objectStore('pmeta').put(meta);
+        tx.objectStore('photos').put(Object.assign({}, meta, { blob: photo.blob }));
+      };
+      tx.oncomplete = resolve;
+      tx.onabort = function () { reject(tx.error || new Error('保存失败')); };
+    });
+  }
+
+  function bindBatchPhotos() {
+    var dialog = el('photoImport'), company = el('photoCompany'), mode = el('photoMatchMode');
+    var save = el('photoImportSave'), preview = el('photoPreview'), source = el('photoSourceStatus');
+    var input = el('inBatchPhotos'), files = [], matches = [], saving = false, pickingFolder = false;
+    var controls = [company, mode, save, el('pickBatchPhotos'), el('pickPhotoFolder'), el('photoImportClose')];
+
+    function render() {
+      var items = S.items.filter(function (item) { return item.company === company.value; });
+      matches = mode.value ? matchPhotoFiles(files, items, mode.value) : [];
+      var matched = matches.filter(function (match) { return match.item; }).length;
+      var ambiguous = matches.filter(function (match) { return match.status === '重复资产，需核对'; }).length;
+      el('photoSummary').textContent = matches.length ? '可导入 ' + matched + ' 张 · 未匹配 ' +
+        (matches.length - matched - ambiguous) + ' 张 · 重复资产 ' + ambiguous + ' 张' : '';
+      preview.replaceChildren();
+      matches.forEach(function (match) {
+        var row = document.createElement('li');
+        var item = match.item;
+        row.textContent = match.file.name + ' → ' + (item ? item.name +
+          (item.sourceSerial ? '（序号 ' + item.sourceSerial + '）' : '') : match.status);
+        preview.appendChild(row);
+      });
+      save.disabled = !matched || saving || pickingFolder;
+      el('pickBatchPhotos').disabled = !company.value || saving || pickingFolder;
+      el('pickPhotoFolder').disabled = el('pickBatchPhotos').disabled;
+      mode.disabled = !files.length || saving || pickingFolder;
+    }
+
+    function selectFiles(selection) {
+      files = selection;
+      source.textContent = files.length ? '已选 ' + files.length + ' 张照片' : '未找到可导入的照片';
+      render();
+    }
+
+    el('btnPhotoImport').onclick = function () {
+      var companies = companyList().filter(function (entry) { return entry.company; });
+      if (!companies.length) { toast('请先导入包含公司名称的盘点表'); return; }
+      company.replaceChildren(new Option('请选择公司', ''));
+      companies.forEach(function (entry) { company.add(new Option(entry.company, entry.company)); });
+      company.value = S.filter.company || '';
+      files = []; mode.value = ''; source.textContent = '';
+      render();
+      dialog.showModal();
+    };
+    company.onchange = render;
+    mode.onchange = render;
+    el('photoImportClose').onclick = function () { if (!saving) dialog.close(); };
+    dialog.addEventListener('cancel', function (event) { if (saving) event.preventDefault(); });
+    dialog.addEventListener('close', function () {
+      StocktakePhotoFolders.clear();
+      files = []; matches = []; input.value = '';
+    });
+    el('pickBatchPhotos').onclick = function () { input.value = ''; input.click(); };
+    input.onchange = function () {
+      if (!dialog.open || !input.files.length) return;
+      StocktakePhotoFolders.clear();
+      selectFiles(Array.from(input.files));
+    };
+    el('pickPhotoFolder').onclick = function () {
+      files = [];
+      source.textContent = '正在选择照片文件夹…';
+      pickingFolder = true;
+      render();
+      StocktakePhotoFolders.pick();
+    };
+    window.receivePhotoFolder = function (entries, error) {
+      pickingFolder = false;
+      if (!dialog.open) { StocktakePhotoFolders.clear(); return; }
+      selectFiles(entries || []);
+      if (error || entries === null) source.textContent = error || '已取消选择文件夹';
+    };
+
+    save.onclick = async function () {
+      var pending = matches.filter(function (match) { return match.item; });
+      if (saving || !pending.length) return;
+      var failures = [], saved = 0;
+      saving = true;
+      controls.forEach(function (control) { control.disabled = true; });
+      try {
+        for (var match of pending) {
+          source.textContent = '正在导入 ' + (saved + failures.length + 1) + ' / ' + pending.length;
+          try {
+            var file = match.file;
+            if (file.id) {
+              var response = await fetch('/folder-photo/' + file.id);
+              if (!response.ok) throw new Error('无法读取照片');
+              file = await response.blob();
+            }
+            await saveBatchPhoto(match.item, file);
+            saved++;
+          } catch (e) { failures.push(match.file); }
+        }
+        await loadAll();
+        renderList();
+        var summary = '已导入 ' + saved + ' 张，跳过 ' + (files.length - pending.length) + ' 张，失败 ' + failures.length + ' 张';
+        if (failures.length) {
+          selectFiles(failures);
+          source.textContent = summary + '。可重试失败照片。';
+        } else { dialog.close(); toast(summary, 4500); }
+      } catch (e) {
+        dialog.close();
+        alert('已成功保存 ' + saved + ' 张。请重开应用刷新记录。');
+      } finally {
+        saving = false;
+        controls.forEach(function (control) { control.disabled = false; });
+        if (dialog.open) render();
+      }
+    };
+  }
+
   async function onPickPhotos(files) {
     var it = S.byId[S.curId]; if (!it || !files || !files.length) return;
     setBusy('正在保存照片…');
@@ -1452,7 +1615,7 @@
     list.forEach(function (g) {
       var nm = safeName(g.company) || '未填公司';
       html += '<div class="exp-item"><div class="info"><div class="nm">' + esc(nm) + '</div><div class="sub">' + g.items + ' 条记录 · 已盘 ' + g.done + ' · 照片 ' + g.photos + ' 张</div></div>' +
-        '<button class="go" data-exp="' + esc(g.company) + '">导出</button></div>';
+        '<button class="go" data-exp="' + esc(g.company) + '">导出盘点照片</button></div>';
     });
     html += '<div class="foot-note" style="padding:6px 4px 0">提示：文件保存在手机「下载/现场盘点助手」中。</div>';
     el('eBody').innerHTML = html;
@@ -1713,9 +1876,11 @@
       '<button class="act" id="hResolve" style="background:#4a6a8f">立即补全待解析地址（' + pendN + ' 张）</button>' +
       '<button class="act" id="hMapNow" style="background:#5b7c9e">在地图中查看当前位置</button></div>' +
 
+      '<div class="help-card"><h4>批量导入资产照片</h4>在首页点「导入资产照片」，先选公司，再多选相册照片或选择照片文件夹。文件夹读取当前层的图片。选择「盘点表序号」或「盘点表资产名称」，核对预览后确认。<br>文件名去掉扩展名后与原表值匹配，例如 004.jpg 或 防水淋雨试验箱.jpg。同一资产有多张照片时，可用 004_1.jpg、004_2.jpg 或 防水淋雨试验箱 (1).jpg。序号的前导零按原表保留。同公司序号或名称重复时，该照片会跳过。<br>批量导入的照片保存为 JPEG，并关联到资产详情、照片清单和导出包。导入时保留画面已有水印，记录导入时间。现场拍照可使用定位及水印设置。</div>' +
+
       '<div class="help-card"><h4>搜索与公司管理</h4>在首页搜索框输入原盘点表的序号、名称、资产编号、型号或地点，可快速查找资产；序号完全匹配的资产排在前面，名称或编号等包含相同内容的记录也会显示。点资产卡片进入详情后可拍照。搜索结果同时受公司、类别和盘点状态筛选影响。<br>若旧记录未显示序号，可重新导入原表并选择“保留已有记录”，补充原表序号。<br>点公司选择框后，长按公司名称或点“删除”，确认后删除该公司本机记录和照片，建议先导出备份。</div>' +
 
-      '<div class="help-card"><h4>⑦ 导出（按公司下载）</h4>数据只在本机，必须导出才能进底稿。点首页「导出」→ 选择公司<b>单独生成并下载</b>一个压缩包（也可「全部公司逐个下载」，文件保存在手机「下载/现场盘点助手」）。<br>包名：<code>公司名称_盘点导出_日期-时间.zip</code>；解压后是<b>以公司名称命名的文件夹</b>，内含：<br>' +
+      '<div class="help-card"><h4>⑦ 导出盘点照片（按公司下载）</h4>数据只在本机，必须导出才能进底稿。点首页「导出盘点照片」→ 选择公司<b>单独生成并下载</b>一个压缩包（也可「全部公司逐个下载」，文件保存在手机「下载/现场盘点助手」）。<br>包名：<code>公司名称_盘点导出_日期-时间.zip</code>；解压后是<b>以公司名称命名的文件夹</b>，内含：<br>' +
       '<code>公司名称/公司名称固定资产盘点.xlsx</code>（按类别各出一份：存货→<code>公司名称存货盘点.xlsx</code>、在建工程→<code>公司名称在建工程盘点.xlsx</code>；第 1 行大标题「公司名称+类别+盘点」，第 2 行盘点截止日/公司/类别/盘点人/监盘人，第 3 行列表头：存货带数量/金额/差异/批次/效期/质量/货权/实测长宽重/测量方法等 30+ 列；在建工程带期初/期末金额、状态、进度/完工度、分部进度、是否达可使用状态、停工原因、访谈与证据等；含全部附加列）<br><code>公司名称/照片.jpg…</code>（已烧录水印，文件名带公司+资产名）<br><code>公司名称/照片清单.csv</code><br><code>公司名称/备份/…</code>（供恢复用）<br>首页公司下拉框可随时<b>切换公司</b>查看与盘点；建议每完成一个公司就导出一次。</div>' +
 
       '<div class="help-card"><h4>⑧ 换手机 / 清缓存后恢复</h4>点下方「从导出包恢复」选之前的 zip。当前：<b>' + S.items.length + ' 条记录、' + pc + ' 张照片</b>' + (usage ? '；' + usage : '') + '。</div>' +
@@ -1767,6 +1932,7 @@
 
   /* ================= 事件绑定 ================= */
   function bind() {
+    bindBatchPhotos();
     el('btnReloc').addEventListener('click', locate);
     el('locPill').addEventListener('click', locate);
 
