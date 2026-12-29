@@ -2,7 +2,9 @@
 (function () {
   'use strict';
   var P = window.ParseKit;
-  var APP_VER = 'v25.6';
+  var platform = window.StocktakePlatform;
+  var storage = window.StocktakeStorage;
+  var APP_VER = 'v25.7';
   var WEEK = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
   var KINDS = ['固定资产', '存货', '在建工程'];
   var STATUSES = ['未盘', '已盘', '账实相符', '盘亏', '盘盈', '待查'];
@@ -51,35 +53,6 @@
   }
   function hhmm(ts) { var d = new Date(ts); return pad(d.getHours()) + ':' + pad(d.getMinutes()); }
 
-  /* ================= IndexedDB ================= */
-  var DB = null;
-  function openDB() {
-    return new Promise(function (res, rej) {
-      var r = indexedDB.open('stocktake-db', 2);
-      r.onupgradeneeded = function (e) {
-        var db = e.target.result;
-        if (!db.objectStoreNames.contains('items')) db.createObjectStore('items', { keyPath: 'id' });
-        if (!db.objectStoreNames.contains('photos')) db.createObjectStore('photos', { keyPath: 'id' });
-        if (!db.objectStoreNames.contains('pmeta')) db.createObjectStore('pmeta', { keyPath: 'id' });
-        if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta', { keyPath: 'k' });
-      };
-      r.onsuccess = function () {
-        DB = r.result;
-        DB.onversionchange = function () { try { DB.close(); } catch (e) { } DB = null; };
-        res(DB);
-      };
-      r.onerror = function () { rej(r.error); };
-      r.onblocked = function () { rej(new Error('本地数据库被其他已打开的窗口占用（旧版本页面），请关闭本应用的其他标签页/窗口后重新打开')); };
-    });
-  }
-  function req(r) { return new Promise(function (res, rej) { r.onsuccess = function () { res(r.result); }; r.onerror = function () { rej(r.error); }; }); }
-  function store(name, mode) { return DB.transaction(name, mode).objectStore(name); }
-  function dbGetAll(name) { return req(store(name, 'readonly').getAll()); }
-  function dbGet(name, key) { return req(store(name, 'readonly').get(key)); }
-  function dbPut(name, val) { return req(store(name, 'readwrite').put(val)); }
-  function dbDel(name, key) { return req(store(name, 'readwrite').delete(key)); }
-  function dbClear(name) { return req(store(name, 'readwrite').clear()); }
-
   /* ================= 状态 ================= */
   var S = {
     items: [], byId: {}, filter: { company: '', kind: '', status: '', kw: '' }, sort: 'default',
@@ -91,7 +64,7 @@
   var SET_DEFAULT = { baseDate: '', wmTitle: '', wmPrefix: '报表截止日：', auditor: '', supervisor: '', watermark: true, geoProvider: 'baidu', geoKey: '', overseaProvider: 'osm', overseaKey: '', filterKind: '' };
   async function loadSettings() {
     try {
-      var m = await dbGet('meta', 'settings');
+      var m = await storage.get('meta', 'settings');
       S.settings = Object.assign({}, SET_DEFAULT, (m && m.v) || {});
     } catch (e) { S.settings = Object.assign({}, SET_DEFAULT); }
     // v25 迁移：境外地址解析默认启用 OpenStreetMap（旧版默认/曾保存为关闭或 Google 的一并切到 OSM）
@@ -104,17 +77,17 @@
   // v1 → v2 迁移：旧版本只存了 photos（含 blob），补建轻量元数据表 pmeta（供地址补全与导出清单使用）
   async function migratePmeta() {
     try {
-      var cnt = await req(store('pmeta', 'readonly').count());
+      var cnt = await storage.count('pmeta');
       if (cnt > 0) return;
-      var icnt = await req(store('photos', 'readonly').count());
+      var icnt = await storage.count('photos');
       if (!icnt) return;
       await new Promise(function (res) {
-        var c = store('photos', 'readonly').openCursor();
+        var c = storage.transaction('photos', 'readonly').objectStore('photos').openCursor();
         c.onsuccess = function () {
           var cur = c.result;
           if (!cur) { res(); return; }
           var v = cur.value;
-          dbPut('pmeta', {
+          storage.put('pmeta', {
             id: v.id, itemId: v.itemId, fileName: v.fileName, ts: v.ts,
             lat: v.lat === undefined ? null : v.lat, lng: v.lng === undefined ? null : v.lng, acc: v.acc === undefined ? null : v.acc,
             addr: v.addr || '', size: v.size || (v.blob && v.blob.size) || 0, watermarked: !!v.watermarked
@@ -127,11 +100,11 @@
   }
 
   function saveSettings() {
-    return dbPut('meta', { k: 'settings', v: S.settings });
+    return storage.put('meta', { k: 'settings', v: S.settings });
   }
 
   async function loadAll() {
-    S.items = await dbGetAll('items');
+    S.items = await storage.getAll('items');
     S.items.sort(function (a, b) { return (a.ord || 0) - (b.ord || 0); });
     S.byId = {};
     S.items.forEach(function (i) { S.byId[i.id] = i; });
@@ -145,15 +118,14 @@
     el('clkDate').textContent = d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + WEEK[d.getDay()];
   }
   function locate(event) {
-    if (!StocktakeLocation.granted()) {
+    if (!platform.hasLocationPermission()) {
       S.locStatus = 'init'; paintLoc();
-      if (event && event.type === 'click') StocktakeLocation.request();
+      if (event && event.type === 'click') platform.requestLocationPermission();
       return;
     }
-    if (!navigator.geolocation) { S.locStatus = 'unsupported'; paintLoc(); return; }
-    if (!window.isSecureContext) { S.locStatus = 'insecure'; paintLoc(); return; }
+    if (!platform.canLocate()) { S.locStatus = 'unsupported'; paintLoc(); return; }
     S.locStatus = 'pending'; paintLoc();
-    navigator.geolocation.getCurrentPosition(function (pos) {
+    platform.locate(function (pos) {
       var c = pos.coords, prev = S.lastLoc;
       var keepAddr = (prev && prev.addr && Math.abs(prev.lat - c.latitude) < 0.0003 && Math.abs(prev.lng - c.longitude) < 0.0003) ? prev.addr : '';
       S.lastLoc = { lat: c.latitude, lng: c.longitude, acc: c.accuracy, ts: Date.now(), addr: keepAddr };
@@ -475,7 +447,7 @@
       var ctl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
       var done = false;
       var timer = setTimeout(function () { if (done) return; done = true; try { ctl && ctl.abort(); } catch (e) { } rej(new Error('超时')); }, ms || 7000);
-      fetch('/address?url=' + encodeURIComponent(url), ctl ? { signal: ctl.signal } : {}).then(function (r) { return r.json(); }).then(function (j) {
+      platform.resolveAddress( ctl ? { signal: ctl.signal } : {}).then(function (r) { return r.json(); }).then(function (j) {
         if (done) return; done = true; clearTimeout(timer); res(j);
       }, function (e) {
         if (done) return; done = true; clearTimeout(timer); rej(e);
@@ -554,7 +526,7 @@
     S.geoBusy = true;
     var okN = 0, failN = 0, remain = 0;
     try {
-      var list = await dbGetAll('pmeta');
+      var list = await storage.getAll('pmeta');
       var pend = list.filter(function (p) { return p.lat !== null && p.lat !== undefined && !p.addr; });
       pend.sort(function (a, b) { return (a.ts || 0) - (b.ts || 0); });
       for (var i = 0; i < pend.length; i++) {
@@ -562,7 +534,7 @@
         var addr = await reverseGeocode(pend[i].lat, pend[i].lng);
         if (addr) {
           await new Promise(function (resolve, reject) {
-            var tx = DB.transaction('pmeta', 'readwrite');
+            var tx = storage.transaction('pmeta', 'readwrite');
             var photos = tx.objectStore('pmeta');
             var get = photos.get(pend[i].id);
             get.onsuccess = function () { if (get.result) { get.result.addr = addr; photos.put(get.result); okN++; } };
@@ -579,7 +551,7 @@
     S.geoBusy = false;
     var pe = el('geoPending');
     if (pe) pe.textContent = '待补全地址的带定位照片：' + Math.max(0, remain) + ' 张';
-    if (manual) { try { var all = await dbGetAll('pmeta'); var r2 = all.filter(function (p) { return p.lat !== null && p.lat !== undefined && !p.addr; }).length; if (el('geoPending')) el('geoPending').textContent = '待补全地址的带定位照片：' + r2 + ' 张'; } catch (e) { } }
+    if (manual) { try { var all = await storage.getAll('pmeta'); var r2 = all.filter(function (p) { return p.lat !== null && p.lat !== undefined && !p.addr; }).length; if (el('geoPending')) el('geoPending').textContent = '待补全地址的带定位照片：' + r2 + ' 张'; } catch (e) { } }
   }
 
   /* ================= 列表渲染 ================= */
@@ -611,7 +583,7 @@
     setBusy('正在删除公司数据…');
     try {
       await new Promise(function (resolve, reject) {
-        var tx = DB.transaction(['items', 'photos', 'pmeta'], 'readwrite');
+        var tx = storage.transaction(['items', 'photos', 'pmeta'], 'readwrite');
         var ids = new Set();
         var cursor = tx.objectStore('items').openCursor();
         cursor.onsuccess = function () {
@@ -935,7 +907,7 @@
     phs.forEach(function (pid) {
       var cached = S.photoCache[pid];
       if (cached && cached._url) return;
-      dbGet('photos', pid).then(function (ph) {
+      storage.get('photos', pid).then(function (ph) {
         if (!ph || !ph.blob) return;
         ph._url = URL.createObjectURL(ph.blob);
         S.thumbUrls.push(ph._url);
@@ -972,7 +944,7 @@
   }
   async function saveItem(it) {
     it.updatedAt = Date.now();
-    await dbPut('items', it);
+    await storage.put('items', it);
     markSaved();
   }
   function refreshStatusDom(it) {
@@ -1073,7 +1045,7 @@
 
   var VIEWER_URL = '';
   async function openViewer(pid) {
-    var ph = (S.photoCache[pid] && S.photoCache[pid].blob) ? S.photoCache[pid] : await dbGet('photos', pid);
+    var ph = (S.photoCache[pid] && S.photoCache[pid].blob) ? S.photoCache[pid] : await storage.get('photos', pid);
     if (!ph || !ph.blob) { toast('照片不存在'); return; }
     if (VIEWER_URL) { try { URL.revokeObjectURL(VIEWER_URL); } catch (e) { } }
     VIEWER_URL = URL.createObjectURL(ph.blob);
@@ -1087,42 +1059,20 @@
     if (VIEWER_URL) { try { URL.revokeObjectURL(VIEWER_URL); } catch (e) { } VIEWER_URL = ''; }
   }
   async function openPhotoMap(pid) {
-    var ph = (S.photoCache[pid] && S.photoCache[pid].lat !== undefined) ? S.photoCache[pid] : await dbGet('photos', pid);
+    var ph = (S.photoCache[pid] && S.photoCache[pid].lat !== undefined) ? S.photoCache[pid] : await storage.get('photos', pid);
     if (!ph || ph.lat === null || ph.lat === undefined) { toast('该照片没有定位信息'); return; }
     var it = S.byId[S.curId] || {};
     var label = (it.name || '盘点位置') + (it.code ? ' ' + it.code : '');
     var links = mapLinks(ph.lat, ph.lng, label);
-    if (!isDomesticCoord(Number(ph.lat), Number(ph.lng))) { location.assign(links.google); return; }
+    if (!isDomesticCoord(Number(ph.lat), Number(ph.lng))) { platform.openMap(links.google); return; }
     var useAmap = confirm('查看位置：\n点「确定」用高德地图，点「取消」用百度地图');
-    location.assign(useAmap ? links.amap : links.baidu);
-  }
-
-  function photoMatchKey(value) {
-    return String(value == null ? '' : value).normalize('NFKC').trim().toLowerCase();
-  }
-
-  function matchPhotoFiles(files, items, field) {
-    var byKey = new Map();
-    items.forEach(function (item) {
-      var key = photoMatchKey(item[field]);
-      if (!key) return;
-      if (!byKey.has(key)) byKey.set(key, []);
-      byKey.get(key).push(item);
-    });
-    return files.map(function (file) {
-      var stem = photoMatchKey(file.name.replace(/\.[^.]+$/, ''));
-      var candidates = byKey.get(stem);
-      var base = stem.replace(/(?:[ _-]+(?:照片)?[0-9]+|\s*\([0-9]+\))$/, '');
-      if (!candidates && base !== stem) candidates = byKey.get(base.trim());
-      return { file: file, item: candidates && candidates.length === 1 ? candidates[0] : null,
-        status: candidates ? (candidates.length === 1 ? '匹配' : '重复资产，需核对') : '未匹配' };
-    });
+    platform.openMap(useAmap ? links.amap : links.baidu);
   }
 
   async function saveBatchPhoto(item, file) {
     var photo = await processPhoto(file, item, true);
     await new Promise(function (resolve, reject) {
-      var tx = DB.transaction(['items', 'photos', 'pmeta'], 'readwrite');
+      var tx = storage.transaction(['items', 'photos', 'pmeta'], 'readwrite');
       var items = tx.objectStore('items');
       var lookup = items.get(item.id);
       lookup.onsuccess = function () {
@@ -1152,12 +1102,12 @@
   function bindBatchPhotos() {
     var dialog = el('photoImport'), company = el('photoCompany'), mode = el('photoMatchMode');
     var save = el('photoImportSave'), preview = el('photoPreview'), source = el('photoSourceStatus');
-    var input = el('inBatchPhotos'), files = [], matches = [], saving = false, pickingFolder = false;
+    var files = [], matches = [], saving = false, pickingFolder = false;
     var controls = [company, mode, save, el('pickBatchPhotos'), el('pickPhotoFolder'), el('photoImportClose')];
 
     function render() {
       var items = S.items.filter(function (item) { return item.company === company.value; });
-      matches = mode.value ? matchPhotoFiles(files, items, mode.value) : [];
+      matches = mode.value ? window.StocktakePhotoMatching.match(files, items, mode.value) : [];
       var matched = matches.filter(function (match) { return match.item; }).length;
       var ambiguous = matches.filter(function (match) { return match.status === '重复资产，需核对'; }).length;
       el('photoSummary').textContent = matches.length ? '可导入 ' + matched + ' 张 · 未匹配 ' +
@@ -1197,28 +1147,28 @@
     el('photoImportClose').onclick = function () { if (!saving) dialog.close(); };
     dialog.addEventListener('cancel', function (event) { if (saving) event.preventDefault(); });
     dialog.addEventListener('close', function () {
-      StocktakePhotoFolders.clear();
-      files = []; matches = []; input.value = '';
+      platform.releasePhotoFolder();
+      files = []; matches = [];
     });
-    el('pickBatchPhotos').onclick = function () { input.value = ''; input.click(); };
-    input.onchange = function () {
-      if (!dialog.open || !input.files.length) return;
-      StocktakePhotoFolders.clear();
-      selectFiles(Array.from(input.files));
-    };
+    el('pickBatchPhotos').onclick = function () { platform.pick('batchPhotos'); };
+    platform.onPick('batchPhotos', function (selection) {
+      if (!dialog.open || !selection.length) return;
+      platform.releasePhotoFolder();
+      selectFiles(Array.from(selection));
+    });
     el('pickPhotoFolder').onclick = function () {
       files = [];
       source.textContent = '正在选择照片文件夹…';
       pickingFolder = true;
       render();
-      StocktakePhotoFolders.pick();
+      platform.pickPhotoFolder();
     };
-    window.receivePhotoFolder = function (entries, error) {
+    platform.onPhotoFolder(function (entries, error) {
       pickingFolder = false;
-      if (!dialog.open) { StocktakePhotoFolders.clear(); return; }
+      if (!dialog.open) { platform.releasePhotoFolder(); return; }
       selectFiles(entries || []);
       if (error || entries === null) source.textContent = error || '已取消选择文件夹';
-    };
+    });
 
     save.onclick = async function () {
       var pending = matches.filter(function (match) { return match.item; });
@@ -1232,9 +1182,7 @@
           try {
             var file = match.file;
             if (file.id) {
-              var response = await fetch('/folder-photo/' + file.id);
-              if (!response.ok) throw new Error('无法读取照片');
-              file = await response.blob();
+              file = await platform.readFolderPhoto(file.id);
             }
             await saveBatchPhoto(match.item, file);
             saved++;
@@ -1275,8 +1223,8 @@
           lat: loc ? loc.lat : null, lng: loc ? loc.lng : null, acc: loc ? Math.round(loc.acc) : null,
           addr: loc ? (loc.addr || '') : '', size: res.blob.size, watermarked: !!res.watermarked, wmTitle: res.wmTitle || ''
         };
-        await dbPut('pmeta', meta);
-        await dbPut('photos', Object.assign({}, meta, { blob: res.blob }));
+        await storage.put('pmeta', meta);
+        await storage.put('photos', Object.assign({}, meta, { blob: res.blob }));
         if (it.kind === '在建工程' && meta.fileName) {
           it.cf = it.cf || {};
           if (!it.cf.visitRef) it.cf.visitRef = meta.fileName;
@@ -1295,8 +1243,8 @@
   async function onDeletePhoto(pid) {
     var it = S.byId[S.curId]; if (!it) return;
     if (!confirm('删除这张照片？（不可恢复）')) return;
-    await dbDel('photos', pid);
-    await dbDel('pmeta', pid);
+    await storage.remove('photos', pid);
+    await storage.remove('pmeta', pid);
     it.photos = (it.photos || []).filter(function (x) { return x !== pid; });
     if (S.photoCache[pid]) { try { URL.revokeObjectURL(S.photoCache[pid]._url); } catch (e) { } delete S.photoCache[pid]; }
     await saveItem(it);
@@ -1549,7 +1497,7 @@
           if (exist && !ctx.overwrite) {
             if (it.sourceSerial && exist.sourceSerial !== it.sourceSerial) {
               exist.sourceSerial = it.sourceSerial;
-              await dbPut('items', exist);
+              await storage.put('items', exist);
             }
             skipped++; continue;
           }
@@ -1559,13 +1507,13 @@
             exist.location = it.location; exist.bookQty = it.bookQty; exist.unit = it.unit; exist.extra = it.extra; exist.cutoff = it.cutoff; exist.cf = it.cf;
             if (it.done !== null && exist.done === null) { exist.done = it.done; exist.status = computeStatus(exist); }
             exist.updatedAt = Date.now();
-            await dbPut('items', exist); updated++;
+            await storage.put('items', exist); updated++;
           } else {
             it.id = id; it.ord = ++ordMax; it.photos = []; it.pseq = 0; it.importedAt = Date.now(); it.updatedAt = Date.now();
             if (it.done === null) it.status = validStatus(rawStatus) ? rawStatus : '未盘';
             else it.status = validStatus(rawStatus) && rawStatus !== '未盘' ? rawStatus : computeStatus(it);
             S.items.push(it); S.byId[id] = it;
-            await dbPut('items', it); added++;
+            await storage.put('items', it); added++;
             if (added % 60 === 0) { el('busyTxt').textContent = '正在导入… 已写入 ' + added + ' 条'; await sleep(0); }
           }
         }
@@ -1617,7 +1565,7 @@
       html += '<div class="exp-item"><div class="info"><div class="nm">' + esc(nm) + '</div><div class="sub">' + g.items + ' 条记录 · 已盘 ' + g.done + ' · 照片 ' + g.photos + ' 张</div></div>' +
         '<button class="go" data-exp="' + esc(g.company) + '">导出盘点照片</button></div>';
     });
-    html += '<div class="foot-note" style="padding:6px 4px 0">提示：文件保存在手机「下载/现场盘点助手」中。</div>';
+    html += '<div class="foot-note" style="padding:6px 4px 0">提示：文件保存在手机「' + esc(platform.downloadLocation) + '」中。</div>';
     el('eBody').innerHTML = html;
     el('exportView').classList.remove('hidden');
   }
@@ -1689,7 +1637,7 @@
         (it.extra || []).forEach(function (kv) { if (!g.seen[kv[0]]) { g.seen[kv[0]] = 1; g.extraHeads.push(kv[0]); } });
         var phs = it.photos || [];
         for (var j = 0; j < phs.length; j++) {
-          var ph = await dbGet('photos', phs[j]);
+          var ph = await storage.get('photos', phs[j]);
           if (!ph || !ph.blob) continue;
           if (it.kind === '在建工程' && ph.addr) geoAddrOf[it.id] = ph.addr;
           var p = compDir + '/' + ph.fileName;
@@ -1735,8 +1683,8 @@
       el('busyTxt').textContent = '正在压缩打包…';
       await sleep(30);
       var zip = await P.makeZip(entries);
-      await saveAndroidFile(zip, compDir + '_盘点导出_' + fmtTs(Date.now()) + '.zip');
-      toast('已保存至 下载/现场盘点助手：「' + compDir + '」导出包（' + its.length + ' 条、' + count + ' 张照片；' + tableNames.join('、') + '）', 4400);
+      await platform.saveFile(zip, compDir + '_盘点导出_' + fmtTs(Date.now()) + '.zip');
+      toast('已保存至 ' + platform.downloadLocation + '：「' + compDir + '」导出包（' + its.length + ' 条、' + count + ' 张照片；' + tableNames.join('、') + '）', 4400);
     } catch (e) { alert('导出「' + compDir + '」失败：' + (e && e.message || e)); }
     setBusy('');
   }
@@ -1766,7 +1714,7 @@
       var compOf = {};
       items.forEach(function (it) { compOf[it.id] = safeName(it.company) || '未填公司'; it.photos = it.photos || []; });
       el('busyTxt').textContent = '正在恢复记录…';
-      for (var i = 0; i < items.length; i++) await dbPut('items', items[i]);
+      for (var i = 0; i < items.length; i++) await storage.put('items', items[i]);
       if (bak.settings) {
         var bk = bak.settings;
         S.settings = Object.assign({}, SET_DEFAULT, bk, { geoKey: S.settings.geoKey, geoProvider: S.settings.geoProvider, overseaProvider: S.settings.overseaProvider, overseaKey: S.settings.overseaKey });
@@ -1792,8 +1740,8 @@
           lat: m.lat === undefined ? null : m.lat, lng: m.lng === undefined ? null : m.lng, acc: m.acc === undefined ? null : m.acc,
           addr: m.addr || '', size: m.size || blob.size, watermarked: !!m.watermarked, wmTitle: m.wmTitle || ''
         };
-        await dbPut('pmeta', mrec);
-        await dbPut('photos', Object.assign({}, mrec, { blob: blob }));
+        await storage.put('pmeta', mrec);
+        await storage.put('photos', Object.assign({}, mrec, { blob: blob }));
         okPh++;
         if (okPh % 20 === 0) { el('busyTxt').textContent = '正在恢复照片… ' + okPh + ' / ' + metas.length; await sleep(0); }
       }
@@ -1806,7 +1754,7 @@
   async function clearAllData() {
     if (!confirm('确定清空全部盘点数据（记录 + 照片）？此操作不可恢复，建议先导出备份。')) return;
     if (!confirm('再次确认：所有未导出的现场照片与实盘结果都会丢失，继续清空？')) return;
-    await dbClear('items'); await dbClear('photos'); await dbClear('pmeta');
+    await storage.clear('items'); await storage.clear('photos'); await storage.clear('pmeta');
     S.photoCache = {}; revokeThumbs();
     await loadAll(); renderList(); el('helpView').classList.add('hidden');
     toast('已清空全部数据');
@@ -1823,7 +1771,7 @@
     } catch (e) { }
     var pc = 0; S.items.forEach(function (i) { pc += (i.photos || []).length; });
     var pmeta = [];
-    try { pmeta = await dbGetAll('pmeta'); } catch (e) { }
+    try { pmeta = await storage.getAll('pmeta'); } catch (e) { }
     var geoN = 0, pendN = 0, wmN = 0;
     pmeta.forEach(function (p) {
       var hasLat = p.lat !== null && p.lat !== undefined;
@@ -1876,11 +1824,13 @@
       '<button class="act" id="hResolve" style="background:#4a6a8f">立即补全待解析地址（' + pendN + ' 张）</button>' +
       '<button class="act" id="hMapNow" style="background:#5b7c9e">在地图中查看当前位置</button></div>' +
 
+      '<div class="help-card"><h4>升级与换机</h4>安卓端可覆盖安装同签名的新版 APK，保留本机盘点数据。换机前请导出公司的 ZIP 备份，在新手机的说明页选择「从导出包恢复」。</div>' +
+
       '<div class="help-card"><h4>批量导入资产照片</h4>在首页点「导入资产照片」，先选公司，再多选相册照片或选择照片文件夹。文件夹读取当前层的图片。选择「盘点表序号」或「盘点表资产名称」，核对预览后确认。<br>文件名去掉扩展名后与原表值匹配，例如 004.jpg 或 防水淋雨试验箱.jpg。同一资产有多张照片时，可用 004_1.jpg、004_2.jpg 或 防水淋雨试验箱 (1).jpg。序号的前导零按原表保留。同公司序号或名称重复时，该照片会跳过。<br>批量导入的照片保存为 JPEG，并关联到资产详情、照片清单和导出包。导入时保留画面已有水印，记录导入时间。现场拍照可使用定位及水印设置。</div>' +
 
       '<div class="help-card"><h4>搜索与公司管理</h4>在首页搜索框输入原盘点表的序号、名称、资产编号、型号或地点，可快速查找资产；序号完全匹配的资产排在前面，名称或编号等包含相同内容的记录也会显示。点资产卡片进入详情后可拍照。搜索结果同时受公司、类别和盘点状态筛选影响。<br>若旧记录未显示序号，可重新导入原表并选择“保留已有记录”，补充原表序号。<br>点公司选择框后，长按公司名称或点“删除”，确认后删除该公司本机记录和照片，建议先导出备份。</div>' +
 
-      '<div class="help-card"><h4>⑦ 导出盘点照片（按公司下载）</h4>数据只在本机，必须导出才能进底稿。点首页「导出盘点照片」→ 选择公司<b>单独生成并下载</b>一个压缩包（也可「全部公司逐个下载」，文件保存在手机「下载/现场盘点助手」）。<br>包名：<code>公司名称_盘点导出_日期-时间.zip</code>；解压后是<b>以公司名称命名的文件夹</b>，内含：<br>' +
+      '<div class="help-card"><h4>⑦ 导出盘点照片（按公司下载）</h4>数据只在本机，必须导出才能进底稿。点首页「导出盘点照片」→ 选择公司<b>单独生成并下载</b>一个压缩包（也可「全部公司逐个下载」，文件保存在手机「' + esc(platform.downloadLocation) + '」）。<br>包名：<code>公司名称_盘点导出_日期-时间.zip</code>；解压后是<b>以公司名称命名的文件夹</b>，内含：<br>' +
       '<code>公司名称/公司名称固定资产盘点.xlsx</code>（按类别各出一份：存货→<code>公司名称存货盘点.xlsx</code>、在建工程→<code>公司名称在建工程盘点.xlsx</code>；第 1 行大标题「公司名称+类别+盘点」，第 2 行盘点截止日/公司/类别/盘点人/监盘人，第 3 行列表头：存货带数量/金额/差异/批次/效期/质量/货权/实测长宽重/测量方法等 30+ 列；在建工程带期初/期末金额、状态、进度/完工度、分部进度、是否达可使用状态、停工原因、访谈与证据等；含全部附加列）<br><code>公司名称/照片.jpg…</code>（已烧录水印，文件名带公司+资产名）<br><code>公司名称/照片清单.csv</code><br><code>公司名称/备份/…</code>（供恢复用）<br>首页公司下拉框可随时<b>切换公司</b>查看与盘点；建议每完成一个公司就导出一次。</div>' +
 
       '<div class="help-card"><h4>⑧ 换手机 / 清缓存后恢复</h4>点下方「从导出包恢复」选之前的 zip。当前：<b>' + S.items.length + ' 条记录、' + pc + ' 张照片</b>' + (usage ? '；' + usage : '') + '。</div>' +
@@ -1925,21 +1875,32 @@
   function openNowMap() {
     if (!S.lastLoc) { toast('当前没有定位，请先点顶部「重定位」'); return; }
     var links = mapLinks(S.lastLoc.lat, S.lastLoc.lng, '当前位置');
-    if (!isDomesticCoord(Number(S.lastLoc.lat), Number(S.lastLoc.lng))) { location.assign(links.google); return; }
+    if (!isDomesticCoord(Number(S.lastLoc.lat), Number(S.lastLoc.lng))) { platform.openMap(links.google); return; }
     var useAmap = confirm('查看当前位置：\n点「确定」用高德地图，点「取消」用百度地图');
-    location.assign(useAmap ? links.amap : links.baidu);
+    platform.openMap(useAmap ? links.amap : links.baidu);
   }
 
   /* ================= 事件绑定 ================= */
   function bind() {
     bindBatchPhotos();
+    document.addEventListener('click', async function (event) {
+      var link = event.target.closest('a[download]');
+      if (!link) return;
+      event.preventDefault();
+      try {
+        var response = await fetch(link.href);
+        if (!response.ok) throw new Error('无法读取模板');
+        await platform.saveFile(await response.blob(), link.download);
+        alert('模板已保存至 ' + platform.downloadLocation);
+      } catch (error) { alert(error.message); }
+    });
     el('btnReloc').addEventListener('click', locate);
     el('locPill').addEventListener('click', locate);
 
     el('btnImport').onclick = () => el('importSources').showModal();
     el('cancelSource').onclick = () => el('importSources').close();
-    el('pickLocal').addEventListener('click', function () { el('importSources').close(); el('inFile').value = ''; el('inFile').click(); });
-    el('inFile').addEventListener('change', function (e) { handleImportFiles(e.target.files); });
+    el('pickLocal').addEventListener('click', function () { el('importSources').close(); platform.pick('tables'); });
+    platform.onPick('tables', handleImportFiles);
     el('btnExport').addEventListener('click', openExport);
     el('btnHelp').addEventListener('click', openHelp);
     el('hBack').addEventListener('click', function () { el('helpView').classList.add('hidden'); });
@@ -2012,8 +1973,8 @@
       var t = e.target.closest('[data-act],[data-del]'); if (!t) return;
       if (t.dataset.del) { onDeletePhoto(t.dataset.del); return; }
       var act = t.dataset.act, it = S.byId[S.curId]; if (!it) return;
-      if (act === 'cam') { el('inCam').value = ''; el('inCam').click(); }
-      else if (act === 'album') { el('inAlbum').value = ''; el('inAlbum').click(); }
+      if (act === 'cam') { platform.pick('camera'); }
+      else if (act === 'album') { platform.pick('album'); }
       else if (act === 'same') {
         if (it.bookQty === null || it.bookQty === undefined || it.bookQty === '') { toast('该条没有账面数量，请手动填写实盘数'); return; }
         it.done = Number(it.bookQty); it.status = '账实相符';
@@ -2043,15 +2004,15 @@
 
     el('viewerClose').addEventListener('click', closeViewer);
     el('viewer').addEventListener('click', function (e) { if (e.target && e.target.id === 'viewer') closeViewer(); });
-    el('inCam').addEventListener('change', function (e) { onPickPhotos(e.target.files); });
-    el('inAlbum').addEventListener('change', function (e) { onPickPhotos(e.target.files); });
+    platform.onPick('camera', onPickPhotos);
+    platform.onPick('album', onPickPhotos);
 
     el('iBack').addEventListener('click', function () { S.importCtx = null; el('importView').classList.add('hidden'); });
     bindImportEvents();
 
     el('hBody').addEventListener('click', function (e) {
       var id = e.target && e.target.id;
-      if (id === 'hRestore') { el('inZip').value = ''; el('inZip').click(); }
+      if (id === 'hRestore') { platform.pick('backup'); }
       else if (id === 'hClear') clearAllData();
       else if (id === 'hReload') location.reload();
       else if (id === 'hSaveSet') saveWmSettings();
@@ -2059,7 +2020,7 @@
       else if (id === 'hResolve') fillPendingAddresses(true);
       else if (id === 'hMapNow') openNowMap();
     });
-    el('inZip').addEventListener('change', function (e) { restoreFromZip(e.target.files && e.target.files[0]); });
+    platform.onPick('backup', function (files) { restoreFromZip(files[0]); });
   }
 
   function goPrevNext(delta) {
@@ -2070,19 +2031,34 @@
     renderDetail();
   }
 
+  platform.onBack(() => {
+  if (document.getElementById('photoImport').open) { document.getElementById('photoImportClose').click(); return true; }
+  if (document.getElementById('companyDialog').open) { document.getElementById('companyDialog').close(); return true; }
+  if (document.getElementById('importSources').open) { document.getElementById('importSources').close(); return true; }
+  const layers = [['viewer','viewerClose'], ['helpView','hBack'], ['exportView','eBack'],
+                  ['importView','iBack'], ['detail','dBack']];
+  for (const [layer, close] of layers) {
+    if (!document.getElementById(layer).classList.contains('hidden')) {
+      document.getElementById(close).click();
+      return true;
+    }
+  }
+  return false;
+});
+
   /* ================= 启动 ================= */
   async function boot() {
     tick(); setInterval(tick, 500);
     bind();
-    window.addEventListener('stocktake-location', function () {
-      if (StocktakeLocation.granted()) locate();
+    platform.onLocationPermission(function () {
+      if (platform.hasLocationPermission()) locate();
       else { S.locStatus = 'fail'; S.locErr = 1; paintLoc(); }
     });
     paintLoc(); locate();
     setInterval(function () { if (!document.hidden) locate(); }, 120000);
     document.addEventListener('visibilitychange', function () { if (!document.hidden) locate(); });
     try {
-      await openDB();
+      await storage.open();
       await loadSettings();
       if (S.settings.filterKind) setKindFilter(S.settings.filterKind, true);
       if (S.settings.wmTitle && isDateOnlyTitle(S.settings.wmTitle)) { S.settings.wmTitle = ''; await saveSettings(); }
@@ -2093,21 +2069,13 @@
     }
     renderList();
     let incomingWork = Promise.resolve();
-    window.receiveStocktake = ids => {
+    platform.onSharedTables(files => {
       incomingWork = incomingWork.then(async () => {
         if (el('importSources').open) el('importSources').close();
-        const files = [];
-        for (const id of ids) {
-          const r = await fetch('/shared/' + id);
-          if (!r.ok) throw new Error('来源应用未授予文件读取权限，请先下载附件，再用其他应用打开。');
-          const name = decodeURIComponent(r.headers.get('X-Filename'));
-          files.push(new File([await r.blob()], name));
-        }
         if (S.importCtx && !confirm('用新收到的文件替换当前导入预览？')) return;
         await handleImportFiles(files);
       }).catch(e => alert(e.message));
-    };
-    StocktakeLocation.ready();
+    });
     window.addEventListener('online', function () { if (canGeo()) fillPendingAddresses(false); });
     setTimeout(function () { if (canGeo() && navigator.onLine !== false) fillPendingAddresses(false); }, 2500);
   }
