@@ -2,7 +2,7 @@
 (function () {
   'use strict';
   var P = window.ParseKit;
-  var APP_VER = 'v25.4';
+  var APP_VER = 'v25.5';
   var WEEK = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
   var KINDS = ['固定资产', '存货', '在建工程'];
   var STATUSES = ['未盘', '已盘', '账实相符', '盘亏', '盘盈', '待查'];
@@ -558,7 +558,16 @@
       for (var i = 0; i < pend.length; i++) {
         if (manual && el('geoPending')) el('geoPending').textContent = '正在补全地址… ' + (i + 1) + ' / ' + pend.length;
         var addr = await reverseGeocode(pend[i].lat, pend[i].lng);
-        if (addr) { pend[i].addr = addr; await dbPut('pmeta', pend[i]); okN++; }
+        if (addr) {
+          await new Promise(function (resolve, reject) {
+            var tx = DB.transaction('pmeta', 'readwrite');
+            var photos = tx.objectStore('pmeta');
+            var get = photos.get(pend[i].id);
+            get.onsuccess = function () { if (get.result) { get.result.addr = addr; photos.put(get.result); okN++; } };
+            tx.oncomplete = resolve;
+            tx.onabort = tx.onerror = function () { reject(tx.error); };
+          });
+        }
         else { failN++; if (failN >= 3) break; }
         await sleep(150);
       }
@@ -573,15 +582,65 @@
 
   /* ================= 列表渲染 ================= */
   function fillCompanies() {
-    var sel = el('fCompany'), cur = S.filter.company;
     var list = [];
-    S.items.forEach(function (i) { var c = i.company || ''; if (c && list.indexOf(c) < 0) list.push(c); });
+    S.items.forEach(function (item) {
+      var company = item.company || '';
+      if (company && list.indexOf(company) < 0) list.push(company);
+    });
     list.sort(function (a, b) { return a.localeCompare(b, 'zh'); });
-    sel.innerHTML = '<option value="">全部公司（' + S.items.length + ' 项）</option>' +
-      list.map(function (c) { return '<option value="' + esc(c) + '">' + esc(c) + '</option>'; }).join('');
-    if (cur && list.indexOf(cur) < 0) cur = '';
-    sel.value = cur; S.filter.company = cur;
+    if (S.filter.company && list.indexOf(S.filter.company) < 0) S.filter.company = '';
+    el('fCompany').textContent = S.filter.company || '全部公司（' + S.items.length + ' 项）';
+    var companies = [''].concat(list);
+    el('companyList').innerHTML = companies.map(function (company) {
+      var label = company || '全部公司（' + S.items.length + ' 项）';
+      return '<div class="company-row"><button type="button" class="company-choice" data-company="' + esc(company) +
+        '" aria-checked="' + (company === S.filter.company) + '" role="radio">' + esc(label) + '</button>' +
+        (company ? '<button type="button" class="company-delete" data-delete-company="' + esc(company) +
+          '" aria-label="删除' + esc(company) + '">删除</button>' : '') + '</div>';
+    }).join('');
   }
+
+  async function deleteCompany(company) {
+    var records = S.items.filter(function (item) { return (item.company || '') === company; });
+    if (!records.length) return;
+    var count = records.reduce(function (total, item) { return total + (item.photos || []).length; }, 0);
+    if (!confirm('删除「' + company + '」？\n该公司 ' + records.length + ' 条盘点记录及 ' + count +
+      ' 张照片将从本机删除，建议先导出备份。')) return;
+    setBusy('正在删除公司数据…');
+    try {
+      await new Promise(function (resolve, reject) {
+        var tx = DB.transaction(['items', 'photos', 'pmeta'], 'readwrite');
+        var ids = new Set();
+        var cursor = tx.objectStore('items').openCursor();
+        cursor.onsuccess = function () {
+          var row = cursor.result;
+          if (row) {
+            if ((row.value.company || '') === company) { ids.add(row.value.id); row.delete(); }
+            row.continue();
+            return;
+          }
+          ['photos', 'pmeta'].forEach(function (name) {
+            var photos = tx.objectStore(name).openCursor();
+            photos.onsuccess = function () {
+              var photo = photos.result;
+              if (!photo) return;
+              if (ids.has(photo.value.itemId)) photo.delete();
+              photo.continue();
+            };
+          });
+        };
+        tx.oncomplete = resolve;
+        tx.onabort = tx.onerror = function () { reject(tx.error || new Error('数据库操作失败')); };
+      });
+      S.photoCache = {};
+      await loadAll();
+      renderList();
+      el('companyDialog').close();
+      toast('已删除「' + company + '」');
+    } catch (e) { alert('删除失败：' + (e && e.message || e)); }
+    setBusy('');
+  }
+
   function filtered() {
     var f = S.filter, kw = f.kw.trim().toLowerCase();
     var arr = S.items.filter(function (i) {
@@ -1654,6 +1713,8 @@
       '<button class="act" id="hResolve" style="background:#4a6a8f">立即补全待解析地址（' + pendN + ' 张）</button>' +
       '<button class="act" id="hMapNow" style="background:#5b7c9e">在地图中查看当前位置</button></div>' +
 
+      '<div class="help-card"><h4>搜索与公司管理</h4>在首页搜索框输入原盘点表的序号、名称、资产编号、型号或地点，可快速查找资产；序号完全匹配的资产排在前面，名称或编号等包含相同内容的记录也会显示。点资产卡片进入详情后可拍照。搜索结果同时受公司、类别和盘点状态筛选影响。<br>若旧记录未显示序号，可重新导入原表并选择“保留已有记录”，补充原表序号。<br>点公司选择框后，长按公司名称或点“删除”，确认后删除该公司本机记录和照片，建议先导出备份。</div>' +
+
       '<div class="help-card"><h4>⑦ 导出（按公司下载）</h4>数据只在本机，必须导出才能进底稿。点首页「导出」→ 选择公司<b>单独生成并下载</b>一个压缩包（也可「全部公司逐个下载」，文件保存在手机「下载/现场盘点助手」）。<br>包名：<code>公司名称_盘点导出_日期-时间.zip</code>；解压后是<b>以公司名称命名的文件夹</b>，内含：<br>' +
       '<code>公司名称/公司名称固定资产盘点.xlsx</code>（按类别各出一份：存货→<code>公司名称存货盘点.xlsx</code>、在建工程→<code>公司名称在建工程盘点.xlsx</code>；第 1 行大标题「公司名称+类别+盘点」，第 2 行盘点截止日/公司/类别/盘点人/监盘人，第 3 行列表头：存货带数量/金额/差异/批次/效期/质量/货权/实测长宽重/测量方法等 30+ 列；在建工程带期初/期末金额、状态、进度/完工度、分部进度、是否达可使用状态、停工原因、访谈与证据等；含全部附加列）<br><code>公司名称/照片.jpg…</code>（已烧录水印，文件名带公司+资产名）<br><code>公司名称/照片清单.csv</code><br><code>公司名称/备份/…</code>（供恢复用）<br>首页公司下拉框可随时<b>切换公司</b>查看与盘点；建议每完成一个公司就导出一次。</div>' +
 
@@ -1723,7 +1784,35 @@
       if (e.target.id === 'eAll') exportAllCompanies();
     });
 
-    el('fCompany').addEventListener('change', function (e) { S.filter.company = e.target.value; renderList(); });
+    el('fCompany').addEventListener('click', function () { fillCompanies(); el('companyDialog').showModal(); });
+    el('companyClose').addEventListener('click', function () { el('companyDialog').close(); });
+    var companyPressTimer = null, companyLongPressed = false, pressX = 0, pressY = 0;
+    var companyList = el('companyList');
+    companyList.addEventListener('pointerdown', function (e) {
+      var choice = e.target.closest('.company-choice');
+      companyLongPressed = false;
+      if (!choice || !choice.dataset.company || e.button !== 0) return;
+      pressX = e.clientX; pressY = e.clientY;
+      companyPressTimer = setTimeout(function () {
+        companyLongPressed = true;
+        deleteCompany(choice.dataset.company);
+      }, 650);
+    });
+    companyList.addEventListener('pointermove', function (e) {
+      if (Math.abs(e.clientX - pressX) > 10 || Math.abs(e.clientY - pressY) > 10) clearTimeout(companyPressTimer);
+    });
+    ['pointerup', 'pointercancel', 'pointerleave'].forEach(function (type) {
+      companyList.addEventListener(type, function () { clearTimeout(companyPressTimer); });
+    });
+    companyList.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+    companyList.addEventListener('click', function (e) {
+      var del = e.target.closest('[data-delete-company]');
+      if (del) { deleteCompany(del.dataset.deleteCompany); return; }
+      var choice = e.target.closest('.company-choice');
+      if (!choice || companyLongPressed) { companyLongPressed = false; return; }
+      S.filter.company = choice.dataset.company || '';
+      fillCompanies(); renderList(); el('companyDialog').close();
+    });
     el('fSort').addEventListener('change', function (e) { S.sort = e.target.value; renderList(); });
     el('fKw').addEventListener('input', function (e) { S.filter.kw = e.target.value; renderList(); });
     el('fKind').addEventListener('click', function (e) {

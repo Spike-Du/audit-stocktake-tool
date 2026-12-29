@@ -68,6 +68,18 @@ select:focus,input:focus,textarea:focus{border-color:var(--pri2);background:#fff
 /* ---- 列表卡片 ---- */
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:11px 12px;margin-bottom:8px;
   box-shadow:0 1px 2px rgba(20,40,70,.05)}
+.company-select{width:100%;min-width:0;min-height:42px;text-align:left;padding:9px 32px 9px 10px;border:1px solid var(--line);border-radius:9px;background:#fbfcfe;color:var(--ink);font-size:14px;position:relative;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.company-select::after{content:"⌄";position:absolute;right:11px}
+.company-dialog{width:min(92vw,480px);max-height:75vh;padding:0;border:0;border-radius:12px;color:var(--ink)}
+.company-dialog::backdrop{background:rgba(0,0,0,.55)}
+.company-dialog header{padding:14px 16px 6px;font-weight:700}
+.company-dialog p{font-size:12px;color:var(--sub);margin:0;padding:0 16px 10px}
+.company-list{max-height:52vh;overflow-y:auto;overscroll-behavior:contain}
+.company-row{display:flex;align-items:center;border-top:1px solid var(--line)}
+.company-choice{flex:1;min-width:0;text-align:left;border:0;background:#fff;color:var(--ink);padding:16px;font-size:15px;overflow-wrap:anywhere;touch-action:pan-y;-webkit-user-select:none;user-select:none}
+.company-choice[aria-checked="true"]{color:var(--pri);font-weight:700}
+.company-delete{border:0;background:#fff;color:#a12620;padding:14px 16px;font-size:13px}
+.company-close{display:block;margin:10px 16px 14px auto;padding:8px 16px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink)}
 .card:active{background:#f4f8ff}
 .c-top{display:flex;align-items:center;gap:6px;margin-bottom:4px}
 .serial{font-size:11.5px;padding:2px 7px;border-radius:6px;background:#17427a;color:white;font-weight:700;margin-right:6px;overflow-wrap:anywhere}
@@ -173,7 +185,7 @@ select:focus,input:focus,textarea:focus{border-color:var(--pri2);background:#fff
   <div class="r1">
     <div class="brand-wrap">
       <span class="brand-logo-box"><img class="brand-logo" src="./logo-reanda.png" alt="REANDA Certified Public Accountants (Special General Partnership) 利安达会计师事务所（特殊普通合伙）"></span>
-      <div class="brand">现场盘点助手<span class="ver">v25.4</span></div>
+      <div class="brand">现场盘点助手<span class="ver">v25.5</span></div>
     </div>
     <div class="clock"><div class="t" id="clkTime">--:--:--</div><div class="d" id="clkDate"></div></div>
   </div>
@@ -192,7 +204,7 @@ select:focus,input:focus,textarea:focus{border-color:var(--pri2);background:#fff
 
   <section class="filters">
     <div class="selects">
-      <select id="fCompany"></select>
+      <button type="button" id="fCompany" class="company-select" aria-haspopup="dialog"></button>
       <select id="fSort">
         <option value="default">默认顺序</option>
         <option value="undone">未盘优先</option>
@@ -261,6 +273,12 @@ select:focus,input:focus,textarea:focus{border-color:var(--pri2);background:#fff
 <div class="toast" id="toast"></div>
 <div class="busy hidden" id="busy"><div class="spinner"></div><div id="busyTxt"></div></div>
 
+<dialog id="companyDialog" class="company-dialog" aria-labelledby="companyTitle">
+  <header id="companyTitle">选择公司</header>
+  <p>点选公司查看记录，长按公司名称可删除</p>
+  <div id="companyList" class="company-list"></div>
+  <button type="button" id="companyClose" class="company-close">关闭</button>
+</dialog>
 <dialog id="importSources" style="max-width:88%;border:0;border-radius:14px;padding:20px;color:#16202c">
 <h3 style="margin:0">导入盘点表</h3><p>QQ、微信、企业微信：打开并下载 Excel 附件，在右上角菜单选「其他应用打开」或「分享」，选择「现场盘点助手」。</p>
 <p>WPS：在「分享」里选「以文件发送」。如果菜单里只有链接，请先将文件另存到手机的下载目录。</p>

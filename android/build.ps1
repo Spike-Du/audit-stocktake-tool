@@ -39,7 +39,7 @@ try {
     Push-Location $work
     try { Run "$tools\aapt.exe" @('add','unsigned.apk','classes.dex') } finally { Pop-Location }
     Run "$tools\zipalign.exe" @('-f','4',"$work\unsigned.apk","$work\aligned.apk")
-    $apk = Join-Path $out '现场盘点助手-v25.4.apk'
+    $apk = Join-Path $out '现场盘点助手-v25.5.apk'
     $signer = "$tools\lib\apksigner.jar"
     Run "$Jdk\bin\java.exe" @('-jar',$signer,'sign','--ks',$key,'--ks-key-alias','field','--ks-pass','env:STOCKTAKE_SIGN_PASS','--v4-signing-enabled','false','--out',"$work\signed.apk","$work\aligned.apk")
     Run "$Jdk\bin\java.exe" @('-jar',$signer,'verify','--verbose',"$work\signed.apk")

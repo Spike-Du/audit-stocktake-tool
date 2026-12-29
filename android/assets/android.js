@@ -33,6 +33,7 @@ document.addEventListener('click', async event => {
 });
 
 window.stocktakeBack = () => {
+  if (document.getElementById('companyDialog').open) { document.getElementById('companyDialog').close(); return true; }
   if (document.getElementById('importSources').open) { document.getElementById('importSources').close(); return true; }
   const layers = [['viewer','viewerClose'], ['helpView','hBack'], ['exportView','eBack'],
                   ['importView','iBack'], ['detail','dBack']];
