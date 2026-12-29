@@ -4,7 +4,7 @@
   var P = window.ParseKit;
   var platform = window.StocktakePlatform;
   var storage = window.StocktakeStorage;
-  var APP_VER = 'v25.7';
+  var APP_VER = 'v25.8';
   var WEEK = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
   var KINDS = ['固定资产', '存货', '在建工程'];
   var STATUSES = ['未盘', '已盘', '账实相符', '盘亏', '盘盈', '待查'];
@@ -447,7 +447,10 @@
       var ctl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
       var done = false;
       var timer = setTimeout(function () { if (done) return; done = true; try { ctl && ctl.abort(); } catch (e) { } rej(new Error('超时')); }, ms || 7000);
-      platform.resolveAddress( ctl ? { signal: ctl.signal } : {}).then(function (r) { return r.json(); }).then(function (j) {
+      platform.resolveAddress(url, ctl ? { signal: ctl.signal } : {}).then(function (r) {
+        if (!r.ok) throw new Error('地址服务请求失败，HTTP ' + r.status);
+        return r.json();
+      }).then(function (j) {
         if (done) return; done = true; clearTimeout(timer); res(j);
       }, function (e) {
         if (done) return; done = true; clearTimeout(timer); rej(e);
